@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -381,9 +382,28 @@ func (s *Server) Start() error {
 	httpErrCh := make(chan error, 1)
 	acceptErrCh := make(chan error, 1)
 
+	// Arboreal fork: optional Unix socket for tailscale serve (trusted identity headers).
+	var trustedListener net.Listener
+	if socketPath := managementHandlers.TrustedSocketPath(); socketPath != "" {
+		if l, errTrusted := openTrustedManagementSocket(socketPath); errTrusted != nil {
+			log.Errorf("trusted management socket disabled: %v", errTrusted)
+		} else {
+			trustedListener = l
+			s.server.ConnContext = managementHandlers.ConnContext
+			log.Infof("trusted management socket on %s", socketPath)
+		}
+	}
+
 	go func() {
 		httpErrCh <- s.server.Serve(httpListener)
 	}()
+	if trustedListener != nil {
+		go func() {
+			if errServe := s.server.Serve(trustedListener); errServe != nil && !errors.Is(errServe, http.ErrServerClosed) {
+				log.Errorf("trusted management socket stopped: %v", errServe)
+			}
+		}()
+	}
 	go func() {
 		acceptErrCh <- s.acceptMuxConnections(listener, httpListener)
 	}()
@@ -520,4 +540,41 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	log.Debug("API server stopped")
 	return nil
+}
+
+// openTrustedManagementSocket listens on path, which must sit in an existing
+// directory owned by this user with mode 0700, so only this user and root can
+// connect.
+func openTrustedManagementSocket(path string) (net.Listener, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("%s must be an absolute path, got %q", managementHandlers.TrustedSocketEnv, path)
+	}
+	dir := filepath.Dir(path)
+	info, errStat := os.Lstat(dir)
+	if errStat != nil {
+		return nil, fmt.Errorf("socket directory %s: %v", dir, errStat)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return nil, fmt.Errorf("socket directory %s must be a real directory with mode 0700", dir)
+	}
+	if !managementHandlers.OwnedByCurrentUser(info) {
+		return nil, fmt.Errorf("socket directory %s must be owned by uid %d", dir, os.Getuid())
+	}
+	if existing, errExisting := os.Lstat(path); errExisting == nil {
+		if existing.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s exists and is not a socket", path)
+		}
+		if errRemove := os.Remove(path); errRemove != nil {
+			return nil, fmt.Errorf("remove stale socket %s: %v", path, errRemove)
+		}
+	}
+	l, errListen := net.Listen("unix", path)
+	if errListen != nil {
+		return nil, errListen
+	}
+	if errChmod := os.Chmod(path, 0o600); errChmod != nil {
+		_ = l.Close()
+		return nil, errChmod
+	}
+	return managementHandlers.TrustedSocketListener{Listener: l}, nil
 }

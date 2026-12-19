@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
 	log "github.com/sirupsen/logrus"
 )
@@ -337,6 +338,18 @@ func (s *Server) serveManagementControlPanel(c *gin.Context) {
 			c.AbortWithStatus(http.StatusInternalServerError)
 			return
 		}
+	}
+
+	if management.IsTrustedManagementRequest(c.Request) {
+		body, errRead := os.ReadFile(filePath)
+		if errRead != nil {
+			log.WithError(errRead).Error("failed to read management control panel asset")
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", management.InjectTrustedPanelBootstrap(body))
+		return
 	}
 
 	c.File(filePath)

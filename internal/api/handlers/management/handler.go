@@ -373,7 +373,10 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 		}
 
 		snapshot := h.managementAuthSnapshot()
-		allowed, statusCode, errMsg := h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
+		allowed, statusCode, errMsg := true, 0, ""
+		if !IsTrustedManagementRequest(c.Request) {
+			allowed, statusCode, errMsg = h.authenticateManagementKey(snapshot, clientIP, localClient, provided)
+		}
 		if !allowed {
 			c.AbortWithStatusJSON(statusCode, gin.H{"error": errMsg})
 			return
